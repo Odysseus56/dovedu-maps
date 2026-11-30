@@ -1,5 +1,5 @@
-# Replaces the files of the release "orbits" (never marked Latest) with those .github/orbits.py writes. A file kept from the
-# release's copy because no archive answered fails the run after the upload, so GitHub sends an email.
+# Replaces the files of the release "orbits" (never marked Latest) with those .github/orbits.py writes. When no archive answered
+# and the kept copy is stale or a needed file is overdue, the run fails after the upload so GitHub sends an email.
 # Runs are also asked for through workflow_dispatch, since GitHub drops most timed runs; the hourly schedule is a backup. A run
 # skips the work while today's file is under 10 minutes old.
 name: orbits
@@ -69,7 +69,7 @@ jobs:
             git config user.name "orbits workflow"; git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
             git commit --allow-empty -m "keepalive: GitHub pauses scheduled workflows after 60 days without a commit" && git push
           fi
-      - name: Fail the run when no archive answered for a file (the release keeps our older copy of it)
+      - name: Fail the run when kept files are stale or overdue (the release keeps our older copy of them)
         if: steps.fresh.outputs.skip != '1'
         run: |
           [ -s alerts.txt ] || exit 0

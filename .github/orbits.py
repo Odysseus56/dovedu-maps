@@ -2,15 +2,18 @@
 import contextlib, datetime, ftplib, gzip, io, re, sys, urllib.error, urllib.request
 from pathlib import Path
 
-OUT = Path('out'); OUT.mkdir(exist_ok=True)
+OUT = Path('out')
 PREV = Path('prev')                   # the release's files before this run (orbits.yml downloads them)
-ALERTS = Path('alerts.txt')           # the files no archive answered for; orbits.yml fails the run on them
+ALERTS = Path('alerts.txt')           # stale or overdue files no archive answered for; orbits.yml fails the run on them
 ESA, WHU = 'gssc.esa.int', 'igs.gnsswhu.cn'
 DAILY = {ESA: '/gnss/data/daily/{y}/{doy}/', WHU: '/pub/gps/data/daily/{y}/brdc/'}
 HOURLY = {ESA: '/gnss/data/hourly/{y}/{doy}/{h}', WHU: '/pub/gps/data/hourly/{y}/{doy}/{h}'}
 BKG = 'https://igs.bkg.bund.de/root_ftp/IGS/BRDC/{y}/{doy}/'
 MIN_BYTES = 10_000
 IONEX_FTP = ((ESA, '/gnss/products/ionex/{y}/{doy}/'), (WHU, '/pub/gps/products/ionex/{y}/{doy}/'))
+BRDC_ALERT_H = 2                  # broadcast orbits stay valid ~4 h: alert once today's kept copy is this old without a refresh
+BRDC_FINAL_ALERT_H = 6            # yesterday's final daily file comes out hours after midnight UTC; alert if still missing past this hour
+IONEX_TOMORROW_ALERT_H = 14       # CODE publishes tomorrow's map around 07:15 UTC; alert if still missing and unreachable past this hour
 PRED_OBS_H, PRED_KEEP = 6, 8      # the app asks for the file names these give: change them only together with the app
 PRED_ALERT_H = 4                  # a source file is out 1-2 h after its hour: none of the last 4 hours' means hours of failures
 
@@ -179,8 +182,25 @@ def with_iono(raw, day, now):
     return gzip.compress('\n'.join(lines[:end] + [note] + add + lines[end:]).encode('latin-1'))
 
 
+def rinex_time(raw):
+    """UTC timestamp from a broadcast file's header (our merge comment, else PGM / RUN BY / DATE), or None."""
+    try: head = gzip.decompress(raw)[:20000].decode('latin-1').splitlines()
+    except OSError: return None
+    lines = []
+    for l in head:
+        if 'END OF HEADER' in l: break
+        lines.append(l)
+    for pred in (lambda l: 'merged by orbits.py' in l, lambda l: l[60:].startswith('PGM / RUN BY / DATE')):
+        for l in lines:
+            if pred(l):
+                m = re.search(r'(\d{8})\s+(\d{6})\s+UTC', l)
+                if m: return datetime.datetime.strptime(m.group(1) + m.group(2), '%Y%m%d%H%M%S').replace(tzinfo=datetime.timezone.utc)
+    return None
+
+
 def broadcast(day, back, now):
-    """(name, bytes) of the day's file (back: days before today), else None; and the alert when no archive answered."""
+    """(name, bytes) of the day's file (back: days before today), else None; and the alert when no archive answered and our
+    copy is stale or missing past the grace window."""
     mine = None
     for n in names(day):
         raw = ours(n)
@@ -196,8 +216,23 @@ def broadcast(day, back, now):
     got, failed = first(tries) if tries else (None, None)
     alert = None
     if got is None:
-        got = mine; print(f'  ours: {mine[0]}' if mine else '  nothing')
-        if failed: alert = f'{day}: no archive answered ({", ".join(failed)}); ' + (f'our copy {mine[0]} kept' if mine else 'none in our copy either')
+        got = mine; age = None; age_note = ''
+        if mine:
+            if back == 0:
+                ts = rinex_time(mine[1])
+                if ts is not None: age = now - ts; age_note = f' ({int(age.total_seconds() // 60)} min old)'
+            print(f'  ours: {mine[0]}{age_note}')
+        else:
+            print('  nothing')
+        if failed:
+            if back == 0:
+                if mine:
+                    if age is None or age >= datetime.timedelta(hours=BRDC_ALERT_H):
+                        alert = f'{day}: no archive answered ({", ".join(failed)}); our copy {mine[0]}{age_note} kept'
+                elif now - now.replace(hour=0, minute=0, second=0, microsecond=0) >= datetime.timedelta(hours=BRDC_ALERT_H):
+                    alert = f'{day}: no archive answered ({", ".join(failed)}); none in our copy either'
+            elif not mine or back > 1 or now.hour >= BRDC_FINAL_ALERT_H:
+                alert = f'{day}: no archive answered ({", ".join(failed)}); ' + (f'our copy {mine[0]} kept' if mine else 'none in our copy either')
     if got:
         try: got = (got[0], with_iono(got[1], day, now))
         except Exception as e: print(f'  ionosphere lines: {type(e).__name__} {str(e)[:80]}')
@@ -211,18 +246,22 @@ def good_ionex(raw):
 
 def ionex(now):
     """([(name, bytes)], alerts): each file from the release's copy (it never changes once out), else ESA's archive, else
-    Wuhan's."""
+    Wuhan's. Alerts only when today has no map at all, or tomorrow's map is still missing past IONEX_TOMORROW_ALERT_H UTC."""
     out, alerts = [], []
     for back, kinds in ((0, ('P0D', 'P1D')), (-1, ('P1D',))):
         day = (now - datetime.timedelta(days=back)).strftime('%Y%j')
+        have, failures = [], []
         for k in kinds:
             name = f'COD0OPS{k}_{day}0000_01D_01H_GIM.INX.gz'; raw = ours(name)
-            if good_ionex(raw): print(f'  ours: {name}'); out.append((name, raw)); continue
+            if good_ionex(raw): print(f'  ours: {name}'); have.append((name, raw)); continue
             def get(host, path):
                 raw = ftp_get(host, path); return (name, raw) if good_ionex(raw) else None
             got, failed = first([(host, lambda h=host, p=folder.format(y=day[:4], doy=day[4:]) + name: get(h, p)) for host, folder in IONEX_FTP])
-            if got: out.append(got)
-            elif failed: alerts.append(f'{name}: no archive answered ({", ".join(failed)})')
+            if got: have.append(got)
+            elif failed: failures.append(f'{name}: no archive answered ({", ".join(failed)})')
+        out.extend(have)
+        if not have and failures and (back == 0 or now.hour >= IONEX_TOMORROW_ALERT_H):
+            alerts.extend(failures)
     return out, alerts
 
 
@@ -281,22 +320,27 @@ def predicted(now):
     return out, (None if fresh or reached else f'predicted orbits: none of the last {PRED_ALERT_H} issue hours, and Wuhan did not answer')
 
 
-now = datetime.datetime.now(datetime.timezone.utc); kept = []; alerts = []
-for back in range(3):
-    day = (now - datetime.timedelta(days=back)).strftime('%Y%j'); print(day)
-    got, alert = broadcast(day, back, now)
-    if alert: alerts.append(alert)
-    if got: (OUT / got[0]).write_bytes(got[1]); kept.append(got[0]); print(f'  wrote {got[0]} ({len(got[1])} B)')
-print('ionosphere maps')
-try:
-    maps, a = ionex(now); alerts += a
-    for name, raw in maps: (OUT / name).write_bytes(raw); kept.append(name); print(f'  wrote {name} ({len(raw)} B)')
-except Exception as e: print(f'  {type(e).__name__} {str(e)[:120]}')
-print('predicted orbits')
-try:
-    cuts, a = predicted(now); alerts += [a] if a else []
-    for name, raw in cuts: (OUT / name).write_bytes(raw); kept.append(name); print(f'  wrote {name} ({len(raw)} B)')
-except Exception as e: print(f'  {type(e).__name__} {str(e)[:120]}')
-print('kept:', kept)
-if alerts: ALERTS.write_text('\n'.join(alerts) + '\n'); print('alerts:', *alerts, sep='\n  ')
-sys.exit(0 if any(n.startswith('BRDC') for n in kept) else 1)    # no BRDC file at all: the workflow leaves the release as it is
+def main():
+    OUT.mkdir(exist_ok=True)
+    now = datetime.datetime.now(datetime.timezone.utc); kept = []; alerts = []
+    for back in range(3):
+        day = (now - datetime.timedelta(days=back)).strftime('%Y%j'); print(day)
+        got, alert = broadcast(day, back, now)
+        if alert: alerts.append(alert)
+        if got: (OUT / got[0]).write_bytes(got[1]); kept.append(got[0]); print(f'  wrote {got[0]} ({len(got[1])} B)')
+    print('ionosphere maps')
+    try:
+        maps, a = ionex(now); alerts += a
+        for name, raw in maps: (OUT / name).write_bytes(raw); kept.append(name); print(f'  wrote {name} ({len(raw)} B)')
+    except Exception as e: print(f'  {type(e).__name__} {str(e)[:120]}')
+    print('predicted orbits')
+    try:
+        cuts, a = predicted(now); alerts += [a] if a else []
+        for name, raw in cuts: (OUT / name).write_bytes(raw); kept.append(name); print(f'  wrote {name} ({len(raw)} B)')
+    except Exception as e: print(f'  {type(e).__name__} {str(e)[:120]}')
+    print('kept:', kept)
+    if alerts: ALERTS.write_text('\n'.join(alerts) + '\n'); print('alerts:', *alerts, sep='\n  ')
+    sys.exit(0 if any(n.startswith('BRDC') for n in kept) else 1)    # no BRDC file at all: the workflow leaves the release as it is
+
+
+if __name__ == '__main__': main()
